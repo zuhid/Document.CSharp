@@ -1,0 +1,26 @@
+@Document_HostAddress = http://localhost:5104
+
+GET {{Document_HostAddress}}/container/
+Accept: application/json
+
+###
+
+POST {{Document_HostAddress}}/container/
+Content-Type: application/json
+Accept: application/json
+
+{
+  "name": "my-container"
+}
+
+###
+
+DELETE {{Document_HostAddress}}/container/
+Content-Type: application/json
+Accept: application/json
+
+{
+  "name": "my-container"
+}
+
+###

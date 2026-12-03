@@ -1,0 +1,195 @@
+# Builds Document and runs the Document.Tests suite against Azurite.
+# Every test is an end-to-end integration test driven over HTTP - there are no unit tests and no
+# Category traits, so the suite cannot be split and Azurite is mandatory for all of it.
+
+# PR validation only. The include list names a branch that does not exist rather than using
+# `trigger: none`, so re-enabling push on main is a one-line comment swap.
+trigger:
+  branches:
+    include:
+      - none
+      # - main
+
+pr:
+  branches:
+    include:
+      - main
+
+parameters:
+  - name: agentPool
+    displayName: Agent pool
+    type: string
+    default: Default
+    values:
+      - Default           # self-hosted agent
+      - Azure Pipelines   # Microsoft-hosted agent (ubuntu-latest)
+
+variables:
+  solution: Document.slnx
+  testProject: Document.Tests/Document.Tests.csproj
+  buildConfiguration: Release
+  # Redirected out of the user profile so the cache task below owns a path that is the same on both
+  # pools, rather than ~/.nuget/packages on one and whatever the self-hosted agent's user has.
+  NUGET_PACKAGES: $(Pipeline.Workspace)/.nuget/packages
+  # DotNetCoreCLI@2 with publishTestResults: true appends its own --results-directory
+  # $(Agent.TempDirectory) to the test command, so that is where the coverage XML lands. Naming it
+  # here is what lets the coverage gate and the publish step point at one agreed path instead of
+  # globbing the whole temp directory and hoping. Passing --results-directory ourselves does not
+  # work: the task appends its copy after our arguments and wins.
+  coverageDirectory: $(Agent.TempDirectory)
+  azuriteLog: $(Agent.TempDirectory)/azurite.log
+
+jobs:
+  - job: build_and_test
+    displayName: Build and Test
+    # Without a cap a test hung on an unreachable Azurite burns the 60-minute default.
+    timeoutInMinutes: 20
+    # Template expressions only expand in stages/jobs/steps/containers, so the pool has to live inside a job rather than at the root of the pipeline.
+    pool:
+      name: ${{ parameters.agentPool }}
+      ${{ if eq(parameters.agentPool, 'Azure Pipelines') }}:
+        vmImage: ubuntu-latest
+
+    steps:
+      # clean: true runs `git clean -ffdx`, which removes bin/, obj/ and Document.Tests/TestResults/
+      # left behind by the previous run. Only matters on the self-hosted Default pool, where the
+      # workspace persists - and it matters because the test step runs --no-build.
+      - checkout: self
+        clean: true
+
+      # The self-hosted Default agent already has the .NET 10 SDK, Node.js and Azurite installed; hosted agents need all three provisioned per run.
+      - ${{ if eq(parameters.agentPool, 'Azure Pipelines') }}:
+          - task: UseDotNet@2
+            displayName: Install .NET 10 SDK
+            inputs:
+              packageType: sdk
+              version: 10.0.x
+
+          - task: UseNode@1
+            displayName: Install Node.js
+            inputs:
+              version: 24.x
+
+          - script: npm install --global azurite@3
+            displayName: Install Azurite
+
+      # Keyed on every csproj, because that is what pins the package versions - there is no
+      # packages.lock.json in this repo. A miss falls back to the last cache for this OS and
+      # restore then tops up only what changed.
+      - task: Cache@2
+        displayName: Cache NuGet packages
+        inputs:
+          key: 'nuget | "$(Agent.OS)" | **/*.csproj'
+          restoreKeys: |
+            nuget | "$(Agent.OS)"
+          path: $(NUGET_PACKAGES)
+
+      # One restore for the whole job; every step after this runs with --no-restore, so the
+      # packages are resolved once instead of once per step.
+      - script: dotnet restore $(solution)
+        displayName: Restore
+
+      # reportgenerator, pinned in dotnet-tools.json, is used by the coverage gate further down.
+      - script: dotnet tool restore
+        displayName: Restore local tools
+
+      # .editorconfig is the style authority, and the next two steps are complementary halves of enforcing it:
+      # this one runs the formatters/fixers over every file, including ones the compiler never looks at.
+      - script: dotnet format $(solution) --no-restore --verify-no-changes --severity error
+        displayName: Verify formatting
+
+      # Both csproj files set EnforceCodeStyleInBuild and AnalysisLevel=latest-recommended, so the .editorconfig
+      # severities are real build diagnostics; -warnaserror also promotes the rules that file deliberately keeps
+      # at `warning` (IDE0055, CA1310, CA2016, CA1849, CA1862). No Azurite needed - this step only compiles, so it
+      # fails the run before the slower test step does, and it is the only explicit build in the pipeline.
+      # Release because that is the configuration that would ship; the test step reuses this output via --no-build.
+      - script: dotnet build $(solution) --no-restore -c $(buildConfiguration) -warnaserror
+        displayName: Verify static code analysis
+
+      # A known CVE in a direct or transitive dependency is not something to merge past, so this
+      # fails the run. There is deliberately no --outdated companion: a new upstream release is not
+      # a property of the change under review, so it would turn PRs yellow for something their
+      # author is not expected to fix. Upgrading is a pulled workflow - update_dotnet_packages in
+      # scripts.sh - not a push notification on someone else's pull request.
+      # `dotnet list package --vulnerable` exits 0 whatever it finds, so the verdict has to be read
+      # out of its output rather than its exit code.
+      - script: |
+          vulnerable="$(dotnet list $(solution) package --vulnerable --include-transitive)"
+          echo "$vulnerable"
+          if echo "$vulnerable" | grep -q 'has the following vulnerable packages'; then
+            echo "##vso[task.logissue type=error]Vulnerable packages found; see the Check vulnerable packages step for the list."
+            exit 1
+          fi
+          echo "No known vulnerabilities."
+        displayName: Check vulnerable packages
+
+      - script: |
+          mkdir -p "$(Agent.TempDirectory)/azurite"
+          nohup azurite --location "$(Agent.TempDirectory)/azurite" \
+            --blobHost 0.0.0.0 --queueHost 0.0.0.0 --tableHost 0.0.0.0 --skipApiVersionCheck \
+            > "$(azuriteLog)" 2>&1 &
+          for i in $(seq 1 30); do
+            node -e 'require("net").connect(10000,"127.0.0.1").on("connect",()=>process.exit(0)).on("error",()=>process.exit(1))' \
+              && echo "Azurite is ready" && exit 0
+            sleep 1
+          done
+          echo "Azurite did not start"
+          exit 1
+        displayName: Start Azurite
+
+      - task: DotNetCoreCLI@2
+        displayName: Run integration tests
+        inputs:
+          command: test
+          projects: $(testProject)
+          # --no-build reuses the Verify static code analysis output, so the suite is not compiled a
+          # second time; the configuration has to match that step's or the test host finds nothing.
+          # --blame-hang turns the usual shape of an Azurite problem - a test that never returns -
+          # into a named culprit and a dump, instead of the job hitting timeoutInMinutes with
+          # nothing to show for it.
+          arguments: >-
+            --no-build
+            -c $(buildConfiguration)
+            --settings Document.Tests/coverlet.runsettings
+            --collect "XPlat Code Coverage"
+            --blame-hang
+            --blame-hang-timeout 5m
+          publishTestResults: true
+          testRunTitle: Document.Tests ($(buildConfiguration), ${{ parameters.agentPool }})
+
+      # The coverage gate. Coverlet's own Threshold option belongs to coverlet.msbuild and
+      # coverlet.console: the XPlat Code Coverage *collector* used above does not implement it and
+      # ignores unknown configuration keys silently, so a threshold in coverlet.runsettings would
+      # enforce nothing. reportgenerator exits non-zero below minimumCoverageThresholds, which is
+      # what actually fails the step.
+      # Line coverage only - the project has no branches at all today (branches-valid="0" in the
+      # cobertura report), so a branch threshold would gate a degenerate 100%.
+      # minimumCoverageThresholds is a reportgenerator *setting*, not one of its dashed parameters,
+      # so it is passed bare. With a leading dash reportgenerator logs "Unknown command line
+      # parameter" and still exits 0 - the gate would be inert and the run would stay green.
+      # reportgenerator runs before `cat` so the summary is printed either way, and its exit code is
+      # re-raised afterwards; a bare `cat` last would mask the failure.
+      - script: |
+          dotnet reportgenerator \
+            -reports:"$(coverageDirectory)/**/coverage.cobertura.xml" \
+            -targetdir:"$(Agent.TempDirectory)/coverage-report" \
+            -reporttypes:TextSummary \
+            minimumCoverageThresholds:lineCoverage=70
+          status=$?
+          cat "$(Agent.TempDirectory)/coverage-report/Summary.txt" || true
+          exit $status
+        displayName: Verify code coverage
+        # succeeded(), not succeededOrFailed(): a failing test run produces partial coverage, and
+        # "below 70%" on top of the real test failure is a misleading second error. Publishing the
+        # numbers below is still worth doing either way.
+        condition: succeeded()
+
+      - task: PublishCodeCoverageResults@2
+        displayName: Publish code coverage
+        condition: succeededOrFailed()
+        inputs:
+          summaryFileLocation: $(coverageDirectory)/**/coverage.cobertura.xml
+
+      - script: cat "$(azuriteLog)"
+        displayName: Azurite logs
+        condition: failed()
